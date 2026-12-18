@@ -1,0 +1,16 @@
+# Python embebido, entorno virtual y modelos descargados
+.python/
+.venv/
+.models/
+__pycache__/
+*.pyc
+
+# Preferencias locales y accesos directos (tienen rutas de este PC)
+.ajustes-*.json
+*.lnk
+
+# Archivos generados
+*.mid
+*.wav
+*.mp3
+*.log

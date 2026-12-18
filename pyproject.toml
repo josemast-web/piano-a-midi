@@ -1,0 +1,27 @@
+[project]
+name = "piano-a-midi"
+version = "1.0.0"
+requires-python = "==3.11.*"
+dependencies = [
+    "demucs==4.1.0",
+    "mido>=1.3,<2",
+    "ncls==0.0.68",
+    "numpy==1.26.4",
+    "torch==2.11.0+cpu",
+    "torchaudio==2.11.0+cpu",
+    "transkun==2.0.1",
+    "yt-dlp>=2025.1.1",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
