@@ -5,6 +5,7 @@ import math
 from importlib.resources import files
 import os
 from pathlib import Path
+import random
 import shutil
 import subprocess
 import sys
@@ -21,15 +22,6 @@ AUDIO_EXTENSIONS = (
 # Share of the whole conversion taken by Demucs when the piano is separated first.
 # Measured on a 6:16 song: Demucs 225 s, Transkun 219 s, so about half each.
 SEPARATION_SHARE = .5
-# Hybrid mode drops a note when, at its pitch and onset, the separated voice is
-# louder than all the separated instruments together. Calibrated on a 6:16 song:
-# it removed 20 % of the notes, almost all on the sung melody, and only 5 % of
-# them also appeared when transcribing the separated piano alone (24 % of the kept).
-VOCAL_LIMIT = .5
-INSTRUMENT_STEMS = ("piano", "guitar", "other", "bass")
-ENERGY_RATE = 22050
-ENERGY_HOP = 441  # 20 ms
-ENERGY_FFT = 4096
 
 
 class ConversionError(Exception):
@@ -38,11 +30,6 @@ class ConversionError(Exception):
 
 def status(message):
     print(f"PIANO_STATUS {message}", flush=True)
-
-
-def info(message):
-    """A short result the converter shows beside the finished file."""
-    print(f"PIANO_INFO {message}", flush=True)
 
 
 class Progress:
@@ -103,28 +90,74 @@ def read_audio(source, sample_rate):
     return np.frombuffer(decoded.stdout, dtype="<f4").reshape(-1, 2).copy()
 
 
-def make_separator(shifts=1):
+def make_separator():
     from demucs.api import Separator
 
-    return Separator(model=MODEL_NAME, device="cpu", jobs=0, shifts=shifts)
+    return Separator(model=MODEL_NAME, device="cpu", jobs=0)
 
 
-def separation_progress(separator, report):
-    """Turn Demucs chunk callbacks into one fraction for the whole separation."""
-    models = getattr(separator.model, "models", [separator.model])
-    segment = max(float(model.segment) for model in models)
-    stride = (1 - separator._overlap) * segment * separator.samplerate
-    shifts = max(1, separator._shifts)
+def shifted_pass(model, padded, offset, max_shift, overlap, chunk_done):
+    """One Demucs pass as demucs.apply.apply_model does it, but yielding each stretch
+    (stems, channels, samples) as soon as no later chunk can change it."""
+    from demucs.apply import TensorChunk, apply_model
+    import torch
 
-    def callback(info):
-        if info.get("state") != "end" or not info.get("audio_length"):
-            return
-        done_in_pass = min(1.0, (info["segment_offset"] + stride) / info["audio_length"])
-        passes = info.get("models", 1) * shifts
-        current = info.get("model_idx_in_bag", 0) * shifts + info.get("shift_idx", 0)
-        report((current + done_in_pass) / passes)
+    lead = max_shift - offset  # Silence before the audio, dropped from the result.
+    mix = TensorChunk(padded, offset, padded.shape[-1] - 2 * max_shift + lead)
+    segment = int(model.samplerate * model.segment)
+    stride = int((1 - overlap) * segment)
+    weight = torch.cat([torch.arange(1, segment // 2 + 1), torch.arange(segment - segment // 2, 0, -1)])
+    weight = weight / weight.max()
+    mixed = torch.zeros(len(model.sources), padded.shape[1], segment)
+    weights = torch.zeros(segment)
+    for start in range(0, mix.length, stride):
+        chunk = apply_model(model, TensorChunk(mix, start, segment), shifts=0, split=False)[0]
+        length = chunk.shape[-1]
+        mixed[..., :length] += weight[:length] * chunk
+        weights[:length] += weight[:length]
+        chunk_done()
+        ready = min(stride, mix.length - start)
+        block = mixed[..., :ready] / weights[:ready]
+        mixed = torch.nn.functional.pad(mixed[..., ready:], (0, ready))
+        weights = torch.nn.functional.pad(weights[ready:], (0, ready))
+        skipped = min(lead, ready)
+        lead -= skipped
+        if skipped < ready:
+            yield block[..., skipped:]
 
-    return callback
+
+def stem_blocks(separator, audio, shifts, report):
+    """Separate audio (channels, samples) piece by piece, so the stems of a long
+    recording never have to be in memory together. Same result as Separator."""
+    import torch
+
+    model, = getattr(separator.model, "models", [separator.model])
+    max_shift = int(.5 * model.samplerate)
+    reference = audio.mean(0)
+    mean, std = reference.mean(), reference.std() + 1e-8
+    del reference
+    padded = torch.nn.functional.pad((audio - mean) / std, (max_shift, max_shift))[None]
+    del audio
+    offsets = [random.randint(0, max_shift) for _ in range(shifts)]
+    stride = int((1 - separator._overlap) * int(model.samplerate * model.segment))
+    total = sum(math.ceil((padded.shape[-1] - max_shift - offset) / stride) for offset in offsets)
+    done = 0
+
+    def chunk_done():
+        nonlocal done
+        done += 1
+        report(done / total)
+
+    passes = [shifted_pass(model, padded, offset, max_shift, separator._overlap, chunk_done) for offset in offsets]
+    pending = [next(blocks) for blocks in passes]
+    # Every pass cuts the audio at different points: average what all of them have.
+    while all(block is not None for block in pending):
+        length = min(block.shape[-1] for block in pending)
+        yield sum(block[..., :length] for block in pending) / shifts * std + mean
+        pending = [
+            block[..., length:] if block.shape[-1] > length else next(blocks, None)
+            for block, blocks in zip(pending, passes)
+        ]
 
 
 def write_wav(destination, audio, sample_rate):
@@ -145,83 +178,34 @@ def write_wav(destination, audio, sample_rate):
         raise ConversionError(f"No pude guardar el piano separado. {detail}".rstrip())
 
 
-def separate(source, torch, shifts, *, energies=False):
-    """Run Demucs. Returns the piano stem, its sample rate and, when asked, the
-    per-pitch energy of each stem the hybrid mode compares."""
-    status("Cargando el modelo de separación…")
-    separator = make_separator(shifts)
-    separator.update_parameter(
-        callback=separation_progress(separator, Progress(0, SEPARATION_SHARE)),
-    )
-    status("Leyendo el audio…")
-    audio = read_audio(source, separator.samplerate)
-    status("Separando los instrumentos con Demucs…")
-    with torch.inference_mode():
-        _, stems = separator.separate_tensor(torch.from_numpy(audio.T))
-    del audio
-    piano = stems["piano"].transpose(0, 1).contiguous().numpy()
-    pitch_energies = None
-    if energies:
-        import soxr
-
-        status("Analizando qué instrumento suena en cada nota…")
-        pitch_energies = {}
-        for name in ("vocals", *INSTRUMENT_STEMS):
-            mono = stems.pop(name).mean(0).numpy()
-            pitch_energies[name] = pitch_energy(soxr.resample(mono, separator.samplerate, ENERGY_RATE))
-    return piano, separator.samplerate, pitch_energies
-
-
-def pitch_energy(mono):
-    """88 rows (A0–C8) by 20 ms frames: magnitude at each pitch and its 2nd and 3rd
-    harmonics, weighted 1, 1/2 and 1/3."""
+def separate(source, torch, shifts, *, keep_piano=True, remove_voice=False):
+    """Run Demucs. Returns the piano stem (None unless kept), the recording without its
+    voice (None unless asked) and their sample rate."""
     import numpy as np
 
-    freqs = np.fft.rfftfreq(ENERGY_FFT, 1 / ENERGY_RATE)
-    bands = []
-    for pitch in range(21, 109):
-        rows = []
-        for harmonic, weight in ((1, 1.0), (2, .5), (3, .33)):
-            frequency = 440 * 2 ** ((pitch - 69) / 12) * harmonic
-            if frequency * 2 ** (.5 / 12) >= ENERGY_RATE / 2:
-                continue
-            low, high = np.searchsorted(freqs, [frequency * 2 ** (-.5 / 12), frequency * 2 ** (.5 / 12)])
-            rows.append((low, max(high, low + 1), weight))
-        bands.append(rows)
-
-    window = np.hanning(ENERGY_FFT).astype(np.float32)
-    padded = np.pad(mono.astype(np.float32), (ENERGY_FFT // 2, ENERGY_FFT // 2))
-    frames = 1 + (len(padded) - ENERGY_FFT) // ENERGY_HOP
-    energy = np.zeros((88, frames), np.float32)
-    for first in range(0, frames, 2000):  # In blocks, to keep memory small.
-        starts = np.arange(first, min(frames, first + 2000)) * ENERGY_HOP
-        block = np.stack([padded[start:start + ENERGY_FFT] for start in starts]) * window
-        spectrum = np.abs(np.fft.rfft(block, axis=1)).T
-        for row, harmonics in enumerate(bands):
-            energy[row, first:first + len(starts)] = sum(
-                weight * spectrum[low:high].max(0) for low, high, weight in harmonics
-            )
-    return energy
-
-
-def without_voice(notes, energies):
-    """Drop the notes the singer produced; keep everything else, pedals included."""
-    kept = []
-    for note in notes:
-        if note.pitch <= 0 or not 21 <= note.pitch <= 108:
-            kept.append(note)
-            continue
-        first = int(note.start * ENERGY_RATE / ENERGY_HOP)
-        last = max(first + 1, int(min(note.end, note.start + .15) * ENERGY_RATE / ENERGY_HOP) + 1)
-        row = note.pitch - 21
-        voice = float(energies["vocals"][row, first:last].mean()) if first < energies["vocals"].shape[1] else 0.0
-        instruments = sum(
-            float(energies[name][row, first:last].mean()) for name in INSTRUMENT_STEMS
-            if first < energies[name].shape[1]
-        )
-        if voice <= VOCAL_LIMIT * (voice + instruments) or voice + instruments == 0:
-            kept.append(note)
-    return kept
+    status("Cargando el modelo de separación…")
+    separator = make_separator()
+    sources = separator.model.sources
+    status("Leyendo el audio…")
+    audio = read_audio(source, separator.samplerate)
+    blocks = stem_blocks(separator, torch.from_numpy(audio.T), shifts, Progress(0, SEPARATION_SHARE))
+    if not remove_voice:
+        del audio  # So stem_blocks can free it.
+    status("Separando los instrumentos con Demucs…")
+    piano = []
+    position = 0
+    with torch.inference_mode():
+        for block in blocks:
+            if keep_piano:
+                piano.append(block[sources.index("piano")].T.contiguous().numpy())
+            if remove_voice:
+                # stem_blocks made its own copy before the first block, so this one can change.
+                voice = block[sources.index("vocals")].T.numpy()
+                audio[position:position + len(voice)] -= voice
+                position += len(voice)
+    return (
+        np.concatenate(piano) if keep_piano else None, audio if remove_voice else None, separator.samplerate,
+    )
 
 
 def load_transkun(torch):
@@ -263,27 +247,35 @@ def report_transcription(model, samples, report):
 
 def convert(source, destination, *, mode="solo", stem=None, shifts=1):
     """mode: "solo" transcribes the recording; "mixed" transcribes the separated
-    piano; "hybrid" transcribes the recording and drops the notes of the voice."""
+    piano; "hybrid" transcribes the recording after subtracting the separated voice.
+
+    Subtracting first beats dropping the voice's notes afterwards: a loud voice hides
+    piano notes from Transkun, and no later filter can bring them back. On eight 24 s
+    test mixes the onset F1 went from .72 to .88."""
     torch = configure_models()
 
-    energies = None
-    if mode in ("mixed", "hybrid"):
-        piano, sample_rate, energies = separate(source, torch, shifts, energies=mode == "hybrid")
+    if mode == "solo":
+        audio = None
+    else:
+        piano, audio, sample_rate = separate(
+            source, torch, shifts, keep_piano=mode == "mixed" or stem is not None, remove_voice=mode == "hybrid",
+        )
         if stem is not None:
             status("Guardando el piano separado…")
             write_wav(stem, piano, sample_rate)
+        if mode == "mixed":
+            audio = piano
+        del piano
     status("Cargando Transkun…")
     model = load_transkun(torch)
 
-    if mode == "mixed":
-        audio = piano
-        if sample_rate != model.fs:
-            import soxr
-
-            audio = soxr.resample(audio, sample_rate, model.fs)
-    else:
+    if audio is None:
         status("Leyendo el audio…")
         audio = read_audio(source, model.fs)
+    elif sample_rate != model.fs:
+        import soxr
+
+        audio = soxr.resample(audio, sample_rate, model.fs)
 
     from transkun.Data import writeMidi
 
@@ -291,13 +283,6 @@ def convert(source, destination, *, mode="solo", stem=None, shifts=1):
     report_transcription(model, len(audio), Progress(0 if mode == "solo" else SEPARATION_SHARE, 1))
     with torch.inference_mode():
         notes = model.transcribe(torch.from_numpy(audio), discardSecondHalf=False)
-
-    if energies is not None:
-        status("Quitando las notas de la voz…")
-        before = sum(1 for note in notes if note.pitch > 0)
-        notes = without_voice(notes, energies)
-        removed = before - sum(1 for note in notes if note.pitch > 0)
-        info(f"{removed} notas de la voz quitadas")
 
     status("Guardando el MIDI…")
     writeMidi(notes).write(str(destination))
@@ -307,7 +292,7 @@ def main():
     parser = argparse.ArgumentParser(description="Transcripción local de piano.")
     parser.add_argument("--prepare", action="store_true", help="Descarga y verifica los modelos.")
     parser.add_argument("--mixed", action="store_true", help="Transcribe solo el piano separado.")
-    parser.add_argument("--hybrid", action="store_true", help="Transcribe la mezcla y quita las notas de la voz.")
+    parser.add_argument("--hybrid", action="store_true", help="Quita la voz de la mezcla y transcribe el resto.")
     parser.add_argument("--stem", type=Path, help="Guarda también el piano separado en este WAV.")
     parser.add_argument("--high-quality", action="store_true", help="Separa dos veces y promedia.")
     parser.add_argument("source", nargs="?", type=Path)

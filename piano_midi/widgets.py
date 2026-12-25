@@ -23,7 +23,7 @@ TIP = "#22333C"
 
 ICONS = {
     "play": "", "pause": "", "start": "", "back": "", "forward": "",
-    "repeat": "", "volume": "", "mute": "", "zoom_in": "", "zoom_out": "",
+    "volume": "", "mute": "", "zoom_in": "", "zoom_out": "",
     "open": "", "recent": "", "fullscreen": "", "window": "", "help": "",
     "note": "", "add": "", "remove": "", "close": "",
 }
@@ -182,9 +182,9 @@ class Slider(tk.Canvas):
 
 
 class Timeline(tk.Canvas):
-    """A seek bar that also shows where the notes are, the played part and the A–B loop.
+    """A seek bar that also shows where the notes are, the played part and the repeated measures.
 
-    Click or drag to move; Shift + drag selects a loop."""
+    Click or drag to move."""
 
     PAD = 8
     BAR = 3
@@ -194,19 +194,17 @@ class Timeline(tk.Canvas):
     TRACK = "#233740"
     BAND = "#33301C"
 
-    def __init__(self, parent, on_seek_start, on_seek, on_seek_end, on_loop):
+    def __init__(self, parent, on_seek_start, on_seek, on_seek_end):
         super().__init__(parent, height=48, background=PANEL, highlightthickness=0, cursor="hand2")
         self.on_seek_start = on_seek_start
         self.on_seek = on_seek
         self.on_seek_end = on_seek_end
-        self.on_loop = on_loop
         self.score = None
         self.position = 0.0
         self.loop = None
         self.bars = []
         self.played = 0
-        self.mode = None
-        self.loop_anchor = 0.0
+        self.seeking = False
         self.items = {}
         self.bind("<Configure>", lambda event: self._layout())
         self.bind("<ButtonPress-1>", self._press)
@@ -323,32 +321,20 @@ class Timeline(tk.Canvas):
     def _press(self, event):
         if not self.duration:
             return
-        seconds = self._seconds(event.x)
-        if event.state & 0x0001:  # Shift: choose a loop.
-            self.mode = "loop"
-            self.loop_anchor = seconds
-            self.set_loop((seconds, seconds))
-        else:
-            self.mode = "seek"
-            self.on_seek_start()
-            self.on_seek(seconds)
+        self.seeking = True
+        self.on_seek_start()
+        self.on_seek(self._seconds(event.x))
 
     def _drag(self, event):
         self._hover(event)
-        seconds = self._seconds(event.x)
-        if self.mode == "seek":
-            self.on_seek(seconds)
-        elif self.mode == "loop":
-            self.set_loop(tuple(sorted((self.loop_anchor, seconds))))
+        if self.seeking:
+            self.on_seek(self._seconds(event.x))
 
     def _release(self, event):
-        if self.mode == "seek":
+        if self.seeking:
             self.on_seek(self._seconds(event.x))
             self.on_seek_end()
-        elif self.mode == "loop":
-            a, b = sorted((self.loop_anchor, self._seconds(event.x)))
-            self.on_loop((a, b) if b - a >= .3 else None)
-        self.mode = None
+        self.seeking = False
 
     def _hover(self, event):
         if not self.duration or not self.items:

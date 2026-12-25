@@ -2,9 +2,10 @@
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
+from copy import copy
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event, RLock, Thread
 # time.monotonic() only advances every 15.6 ms on Windows; perf_counter() is precise.
 from time import perf_counter as clock, sleep
@@ -14,6 +15,19 @@ from time import perf_counter as clock, sleep
 FINE_WAIT = .02
 
 import mido
+
+DRUM_CHANNEL = 9  # Its "pitches" are different instruments, so they are never transposed.
+
+
+def shift_pitch(pitch, channel, semitones):
+    if channel == DRUM_CHANNEL:
+        return pitch
+    pitch += semitones
+    while pitch > 127:
+        pitch -= 12
+    while pitch < 0:
+        pitch += 12
+    return pitch
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +88,17 @@ class Score:
             self.note_starts.append(note.start)
             self.note_end_max.append(farthest_end)
         self._sustain()
+
+    def transposed(self, semitones):
+        """A copy of the score sounding semitones higher (or lower); timing is shared."""
+        other = copy(self)
+        other.notes = [replace(note, pitch=shift_pitch(note.pitch, note.channel, semitones)) for note in self.notes]
+        other.events = [
+            message.copy(note=shift_pitch(message.note, message.channel, semitones))
+            if message.type in ("note_on", "note_off", "polytouch") else message
+            for message in self.events
+        ]
+        return other
 
     def _sustain(self):
         """A note released while the pedal is down keeps sounding until the pedal
@@ -167,7 +192,7 @@ class Player:
         self.thread = None
         self.stopping = False
         self.fine_timer = False
-        self.loop = None  # (start, end) in score seconds while A–B repeat is on.
+        self.loop = None  # (start, end) in score seconds while some measures repeat.
         self.volume = 1.0
 
     @property
@@ -212,7 +237,7 @@ class Player:
             self.synth.send(score.events[index])
         self.index = until
         if self.loop and position >= self.loop[1]:
-            # Jump back to A without stopping the thread.
+            # Jump back to the start without stopping the thread.
             self.synth.silence()
             self.anchor = self.loop[0]
             self._restore_at(self.anchor)
@@ -232,6 +257,15 @@ class Player:
             self.anchor = 0.0
             self.index = 0
             self.loop = None
+
+    def replace_score(self, score):
+        """Swap in another version of the same piece, keeping position, loop and playback."""
+        with self.lock:
+            resume = self.playing
+            self.pause()  # Silences the notes of the old version.
+            self.score = score
+            if resume:
+                self.play()
 
     def _restore_at(self, position):
         self.index = bisect_left(self.score.event_times, position)

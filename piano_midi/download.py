@@ -8,6 +8,7 @@ import argparse
 import ctypes
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import traceback
@@ -16,6 +17,12 @@ import uuid
 from .conversion import ConversionError, Progress, ffmpeg_path, status
 
 SUPPORTED_HOSTS = ("youtube.com", "youtu.be", "music.youtube.com", "instagram.com")
+# A link ends at a space or where the next one starts, in case they were pasted together.
+# "https://" may be missing in links to the supported sites.
+LINK = re.compile(
+    r"(?:https?://|(?<![\w.@/-])(?:[\w-]+\.)*(?:youtube\.com|youtu\.be|instagram\.com)/)"
+    r"(?:(?!https?://)[^\s<>\"])+", re.IGNORECASE,
+)
 
 
 def downloads_folder():
@@ -37,6 +44,15 @@ def downloads_folder():
 def looks_supported(url):
     url = url.strip().lower()
     return url.startswith(("http://", "https://")) and any(host in url for host in SUPPORTED_HOSTS)
+
+
+def find_links(text):
+    """The links in a pasted text, in order and without repeats; any other text is ignored."""
+    links = []
+    for link in LINK.findall(text):
+        link = link.rstrip(",;.)]}'")
+        links.append(link if link.lower().startswith("http") else f"https://{link}")
+    return list(dict.fromkeys(links))
 
 
 def parse_time(text):

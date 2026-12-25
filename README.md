@@ -34,5 +34,7 @@ El último comando descarga los pesos de Demucs en `.models/`. Las versiones de 
 - `piano_midi/converter_app.py`, `conversion.py`: convertidor y proceso de conversión
 - `piano_midi/player_app.py`, `widgets.py`, `midi.py`, `roll.py`, `audio.py`: reproductor
 - `piano_midi/ui.py`, `settings.py`: estilo, arrastrar archivos y preferencias
+- `iphone/index.html`: visualizador para iPhone, una sola página web sin dependencias que se abre en Safari
+- `iphone/test_core.py`: comprueba que la página analiza los MIDI igual que el reproductor (necesita Node)
 
 Las preferencias locales (`.ajustes-*.json`), el entorno `.venv`, Python embebido y los modelos no se versionan.

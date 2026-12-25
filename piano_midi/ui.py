@@ -8,13 +8,21 @@ import tkinter as tk
 from tkinter import ttk
 
 PROJECT = Path(__file__).resolve().parent.parent
-WINDOW = "#F3F6F6"
-INK = "#172835"
-MUTED = "#506473"
-ACCENT = "#176C64"
-BORDER = "#B9C9CB"
-GOOD = "#1D7A4C"
-BAD = "#A63D32"
+# Dark palette, matching the player (widgets.py).
+WINDOW = "#0C151A"
+PANEL = "#121E24"
+PANEL_HI = "#1B2B33"
+PANEL_PRESS = "#233740"
+INK = "#E4EDEF"
+MUTED = "#8DA4AE"
+DISABLED = "#5A737E"
+ACCENT = "#3FD0B6"
+ACCENT_HI = "#62DEC8"
+ACCENT_PRESS = "#2FB29B"
+ON_ACCENT = "#08241F"
+BORDER = "#2A3F49"
+GOOD = "#5FD39A"
+BAD = "#FF8A7A"
 
 
 def clock_text(seconds):
@@ -68,55 +76,64 @@ def style_window(root):
     root.configure(background=WINDOW)
     style = ttk.Style(root)
     style.theme_use("clam")
-    style.configure(".", background=WINDOW, foreground=INK, font=("Segoe UI", 10))
+    style.configure(
+        ".", background=WINDOW, foreground=INK, font=("Segoe UI", 10), bordercolor=BORDER,
+        lightcolor=WINDOW, darkcolor=WINDOW, troughcolor=PANEL, focuscolor=ACCENT,
+        fieldbackground=PANEL, insertcolor=INK, selectbackground=ACCENT, selectforeground=ON_ACCENT,
+    )
     style.configure("Heading.TLabel", font=("Segoe UI Semibold", 22))
     style.configure("Muted.TLabel", foreground=MUTED)
     style.configure("Time.TLabel", foreground=MUTED, font=("Consolas", 10))
     style.configure("Hint.TLabel", foreground=MUTED, font=("Segoe UI", 9))
+    style.configure("TLabelframe", bordercolor=BORDER, lightcolor=WINDOW, darkcolor=WINDOW)
+    style.configure("TLabelframe.Label", foreground=MUTED)
+    style.configure("TEntry", fieldbackground=PANEL, foreground=INK, lightcolor=PANEL, padding=4)
+    style.map("TEntry", bordercolor=[("focus", ACCENT)])
+
+    def button(name, padding, normal, hover, press, text, **extra):
+        style.configure(
+            name, padding=padding, background=normal, foreground=text, bordercolor=normal,
+            darkcolor=normal, lightcolor=normal, **extra,
+        )
+        states = [("disabled", PANEL), ("pressed", press), ("active", hover)]
+        for option in ("background", "bordercolor", "darkcolor", "lightcolor"):
+            style.map(name, **{option: states})
+        style.map(name, foreground=[("disabled", DISABLED)])
+
+    button("TButton", (12, 7), PANEL_HI, PANEL_PRESS, BORDER, INK)
+    button("Small.TButton", (8, 4), PANEL_HI, PANEL_PRESS, BORDER, INK)
+    button("Accent.TButton", (16, 8), ACCENT, ACCENT_HI, ACCENT_PRESS, ON_ACCENT, font=("Segoe UI Semibold", 10))
+
+    for name in ("TRadiobutton", "TCheckbutton"):
+        style.configure(
+            name, padding=(0, 3), indicatorbackground=PANEL, indicatorforeground=ON_ACCENT,
+            upperbordercolor=MUTED, lowerbordercolor=MUTED,
+        )
+        style.map(
+            name, background=[("active", WINDOW)], foreground=[("disabled", DISABLED)],
+            indicatorbackground=[("disabled", WINDOW), ("selected", ACCENT)],
+            upperbordercolor=[("disabled", BORDER), ("selected", ACCENT)],
+            lowerbordercolor=[("disabled", BORDER), ("selected", ACCENT)],
+        )
     style.configure(
-        "TButton", padding=(12, 7), background="#FFFFFF", bordercolor=BORDER,
-        focuscolor=ACCENT, darkcolor="#FFFFFF", lightcolor="#FFFFFF",
+        "Horizontal.TProgressbar", background=ACCENT, troughcolor=PANEL_HI,
+        bordercolor=PANEL_HI, lightcolor=ACCENT, darkcolor=ACCENT,
     )
-    style.map(
-        "TButton", background=[("disabled", "#E7ECEC"), ("pressed", "#D9E8E8"), ("active", "#E8F2F0")],
-        foreground=[("disabled", "#6B7F85")],
-    )
-    style.configure("Small.TButton", padding=(8, 4))
     style.configure(
-        "Accent.TButton", background=ACCENT, foreground="#FFFFFF", bordercolor=ACCENT,
-        darkcolor=ACCENT, lightcolor=ACCENT, focuscolor="#FFFFFF",
-        font=("Segoe UI Semibold", 10),
+        "Vertical.TScrollbar", background=PANEL_PRESS, troughcolor=PANEL, bordercolor=PANEL,
+        lightcolor=PANEL_PRESS, darkcolor=PANEL_PRESS, arrowcolor=MUTED,
     )
-    style.map(
-        "Accent.TButton",
-        background=[("disabled", "#E7ECEC"), ("pressed", "#104D48"), ("active", "#1B7F75")],
-        foreground=[("disabled", "#6B7F85")],
-        bordercolor=[("disabled", BORDER)],
-        darkcolor=[("disabled", "#E7ECEC")],
-        lightcolor=[("disabled", "#E7ECEC")],
-    )
-    style.configure("Toggle.TButton", padding=(8, 4))
-    style.map(
-        "Toggle.TButton",
-        background=[("selected", ACCENT), ("disabled", "#E7ECEC"), ("active", "#E8F2F0")],
-        foreground=[("selected", "#FFFFFF"), ("disabled", "#6B7F85")],
-    )
-    style.configure("TRadiobutton", padding=(0, 3), focuscolor=ACCENT)
-    style.map("TRadiobutton", indicatorcolor=[("selected", ACCENT)], foreground=[("disabled", MUTED)])
-    style.configure("TCheckbutton", padding=(0, 3), focuscolor=ACCENT)
-    style.map("TCheckbutton", indicatorcolor=[("selected", ACCENT)], foreground=[("disabled", MUTED)])
-    style.configure("Horizontal.TScale", background=ACCENT, troughcolor="#D7E3E2", bordercolor=BORDER)
+    style.map("Vertical.TScrollbar", background=[("disabled", PANEL), ("active", BORDER)])
     style.configure(
-        "Horizontal.TProgressbar", background=ACCENT, troughcolor="#D7E3E2",
-        bordercolor="#D7E3E2", lightcolor=ACCENT, darkcolor=ACCENT,
+        "Treeview", background=PANEL, fieldbackground=PANEL, foreground=INK, bordercolor=BORDER,
+        lightcolor=PANEL, darkcolor=PANEL, rowheight=30, font=("Segoe UI", 10),
     )
-    style.map("TCombobox", fieldbackground=[("readonly", "#FFFFFF")])
     style.configure(
-        "Treeview", background="#FFFFFF", fieldbackground="#FFFFFF", bordercolor=BORDER,
-        rowheight=28, font=("Segoe UI", 10),
+        "Treeview.Heading", background=PANEL_HI, foreground=MUTED, font=("Segoe UI Semibold", 9),
+        bordercolor=BORDER, lightcolor=PANEL_HI, darkcolor=PANEL_HI, padding=(6, 5),
     )
-    style.configure("Treeview.Heading", background="#E7ECEC", font=("Segoe UI Semibold", 9), bordercolor=BORDER)
-    style.map("Treeview", background=[("selected", "#D9E8E8")], foreground=[("selected", INK)])
+    style.map("Treeview.Heading", background=[("active", PANEL_PRESS)])
+    style.map("Treeview", background=[("selected", PANEL_PRESS)], foreground=[("selected", INK)])
 
 
 # Windows file drop. Tk has no drag-and-drop of its own, so the top-level

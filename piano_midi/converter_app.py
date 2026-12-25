@@ -15,11 +15,15 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from .conversion import AUDIO_EXTENSIONS
-from .download import clip_label, downloads_folder, looks_supported, parse_time
+from .download import clip_label, downloads_folder, find_links, looks_supported, parse_time
 from .settings import Settings
-from .ui import PROJECT, clock_text, enable_file_drop, make_root, python, pythonw
+from .ui import (
+    ACCENT, BAD, BORDER, GOOD, INK, MUTED, PANEL, PANEL_HI, PROJECT, WINDOW,
+    clock_text, dark_title_bar, enable_file_drop, make_root, python, pythonw,
+)
 
 TITLE = "Convertir a MIDI"
+LINK_ROWS = 6  # The link box grows up to this many lines.
 HIDDEN_PROCESS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 STATE_TEXT = {
     "queued": "En cola", "downloading": "Descargando…", "running": "Convirtiendo…", "done": "Listo",
@@ -58,7 +62,6 @@ class Item:
     stem: Path | None = None
     error: str = ""
     notes_found: bool = True
-    info: str = ""
 
 
 class ConversionJob:
@@ -73,7 +76,6 @@ class ConversionJob:
         self.log = deque(maxlen=18)
         self.started_at = monotonic()
         self.cancelled = False
-        self.info = ""
 
         # Stage the results beside their destination so publication is an atomic move.
         self.stage = TemporaryDirectory(prefix=".piano-midi-", dir=folder)
@@ -111,8 +113,6 @@ class ConversionJob:
                         self.events.put(("progress", int(line.removeprefix("PIANO_PROGRESS "))))
                     except ValueError:
                         pass
-                elif line.startswith("PIANO_INFO "):
-                    self.info = line.removeprefix("PIANO_INFO ")
                 elif line.startswith("PIANO_ERROR "):
                     self.events.put(("error", line.removeprefix("PIANO_ERROR ")))
                 elif line:
@@ -220,7 +220,6 @@ class ConverterApp:
         self.folder_text = tk.StringVar()
         self.status_text = tk.StringVar(value="Agrega audios para empezar.")
         self.time_text = tk.StringVar()
-        self.link_text = tk.StringVar()
         self.clip = tk.BooleanVar(value=False)
         self.clip_start = tk.StringVar()
         self.clip_end = tk.StringVar()
@@ -251,13 +250,21 @@ class ConverterApp:
         link = ttk.Frame(heading)
         link.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         link.columnconfigure(1, weight=1)
-        ttk.Label(link, text="Enlace").grid(row=0, column=0, padx=(0, 10))
-        self.link_entry = ttk.Entry(link, textvariable=self.link_text, font=("Segoe UI", 10))
-        self.link_entry.grid(row=0, column=1, sticky="ew", ipady=4)
-        self.link_entry.bind("<Return>", lambda event: self.add_link())
-        ttk.Button(link, text="Descargar y convertir", command=self.add_link).grid(row=0, column=2, padx=(8, 0))
+        ttk.Label(link, text="Enlaces").grid(row=0, column=0, padx=(0, 10))
+        self.link_box = tk.Text(
+            link, height=1, width=20, wrap="none", undo=True, font=("Segoe UI", 10), foreground=INK,
+            background=PANEL, insertbackground=INK,
+            relief="flat", borderwidth=0, padx=6, pady=6,
+            highlightthickness=1, highlightbackground=BORDER, highlightcolor=ACCENT,
+        )
+        self.link_box.grid(row=0, column=1, sticky="ew")
+        self.link_box.bind("<Return>", self._link_return)
+        self.link_box.bind("<Shift-Return>", lambda event: None)  # A new line, as usual.
+        self.link_box.bind("<Tab>", self._link_tab)
+        self.link_box.bind("<<Modified>>", self._fit_link_box)
+        ttk.Button(link, text="Descargar y convertir", command=self.add_links).grid(row=0, column=2, padx=(8, 0))
         ttk.Label(
-            link, text="Pega un enlace de YouTube o Instagram. El MP3 y el MIDI se guardan en Descargas.",
+            link, text="Pega uno o varios enlaces de YouTube o Instagram. Se procesan en orden y se guardan en Descargas.",
             style="Hint.TLabel",
         ).grid(row=1, column=1, sticky="w", pady=(3, 0))
         ttk.Checkbutton(
@@ -277,7 +284,7 @@ class ConverterApp:
             style="Hint.TLabel",
         ).pack(side="left", padx=(4, 0))
         for entry in (start, end):
-            entry.bind("<Return>", lambda event: self.add_link())
+            entry.bind("<Return>", lambda event: self.add_links())
         self.link_frame = link
 
         queue = ttk.Frame(body)
@@ -291,9 +298,9 @@ class ConverterApp:
         self.tree.column("#0", width=380, stretch=True)
         self.tree.column("state", width=310, stretch=False)
         self.tree.column("time", width=70, stretch=False, anchor="e")
-        self.tree.tag_configure("done", foreground="#1D7A4C")
-        self.tree.tag_configure("error", foreground="#A63D32")
-        self.tree.tag_configure("cancelled", foreground="#6B7F85")
+        self.tree.tag_configure("done", foreground=GOOD)
+        self.tree.tag_configure("error", foreground=BAD)
+        self.tree.tag_configure("cancelled", foreground=MUTED)
         self.tree.grid(row=0, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(queue, orient="vertical", command=self.tree.yview)
         scroll.grid(row=0, column=1, sticky="ns")
@@ -301,10 +308,11 @@ class ConverterApp:
         self.tree.bind("<Double-1>", lambda event: self.open_selected())
         self.tree.bind("<Return>", lambda event: self.open_selected())
         self.tree.bind("<Delete>", lambda event: self.remove_selected())
+        self.tree.bind("<Button-3>", self._show_menu)
         self.tree.bind("<<TreeviewSelect>>", lambda event: self._refresh_buttons())
         self.empty_hint = tk.Label(
             self.tree, text="Arrastra aquí tus archivos de audio\no pulsa «Agregar audios…»",
-            background="#FFFFFF", foreground="#6B7F85", font=("Segoe UI", 12),
+            background=PANEL, foreground=MUTED, font=("Segoe UI", 12),
         )
 
         actions = ttk.Frame(body)
@@ -405,7 +413,7 @@ class ConverterApp:
         running = self.job is not None
         self.mode_hint.configure(text={
             "solo": "Transcribe la grabación entera. Para piano solo, sin voz ni otros instrumentos.",
-            "hybrid": "Transcribe la canción entera y quita las notas que vienen de la voz. Tarda el doble.",
+            "hybrid": "Quita la voz de la grabación y transcribe todo lo demás. Tarda el doble.",
             "mixed": "Separa el piano y transcribe solo eso. Puede perder notas si el piano suena flojo.",
         }[self.mode.get()])
         for widget in (self.quality_check, self.stem_check):
@@ -485,37 +493,65 @@ class ConverterApp:
             return False
         return start, end
 
-    def add_link(self):
-        url = self.link_text.get().strip()
-        if not url:
+    def _link_return(self, event):
+        self.add_links()
+        return "break"  # Without adding a line.
+
+    def _link_tab(self, event):
+        event.widget.tk_focusNext().focus_set()
+        return "break"
+
+    def _fit_link_box(self, event=None):
+        lines = int(self.link_box.index("end-1c").split(".")[0])
+        self.link_box.configure(height=min(lines, LINK_ROWS))
+        self.link_box.edit_modified(False)  # So the next change is notified too.
+
+    def _set_links(self, text):
+        self.link_box.delete("1.0", "end")
+        self.link_box.insert("1.0", text)
+
+    def add_links(self):
+        """Queue every link in the box (or in the clipboard, if it is empty), in the order they appear."""
+        text = self.link_box.get("1.0", "end").strip()
+        if not text:
             try:
-                url = self.root.clipboard_get().strip()
+                text = self.root.clipboard_get()
             except tk.TclError:
-                url = ""
-        if not looks_supported(url):
-            self._error("Pega un enlace de YouTube (youtube.com, youtu.be) o de Instagram (instagram.com).")
+                text = ""
+        links = find_links(text)
+        supported = [url for url in links if looks_supported(url)]
+        if not supported:
+            self._error("Pega enlaces de YouTube (youtube.com, youtu.be) o de Instagram (instagram.com).")
             return
         clip = self._clip_range()
         if clip is False:
             return
+        for url in supported:
+            self._queue_link(url, clip)
+        rejected = [url for url in links if url not in supported]
+        self._set_links("\n".join(rejected))
+        self._refresh_buttons()
+        if not self.job:
+            self.start()
+        if rejected:
+            self._error(
+                f"Agregué {len(supported)} enlace(s). Estos no son de YouTube ni de Instagram "
+                "y siguen en el campo:\n\n" + "\n".join(rejected)
+            )
+
+    def _queue_link(self, url, clip):
         start, end = clip or (None, None)
         if any(
             item.url == url and (item.start, item.end) == (start, end)
             and item.state in ("queued", "downloading", "running")
             for item in self.items.values()
         ):
-            self.link_text.set("")
             return
         text = f"{url}  ({clip_label(start, end)})" if clip else url
         item_id = self.tree.insert("", "end", text=text, values=(STATE_TEXT["queued"], ""))
         self.items[item_id] = Item(None, url=url, start=start, end=end)
-        self.link_text.set("")
         if self.job:
             self.batch.append(item_id)
-            self._refresh_buttons()
-        else:
-            self._refresh_buttons()
-            self.start()
 
     def add_files(self, paths):
         added, skipped = 0, []
@@ -577,8 +613,6 @@ class ConverterApp:
             text = f"{self.stage_text or text} {item.percent} %" if item.percent else (self.stage_text or text)
         elif item.state == "done":
             text = "Listo" if item.notes_found else "Listo, sin notas detectadas"
-            if item.info:
-                text += f" · {item.info}"
             if item.stem:
                 text += " + piano WAV"
         elif item.state == "error":
@@ -602,7 +636,37 @@ class ConverterApp:
         self.clear_button.state(["!disabled" if has_finished else "disabled"])
         has_queue = self._count("queued") > 0
         self.convert_button.state(["!disabled" if has_queue and not self.job else "disabled"])
+        waiting = self._count("queued") if not self.job else 0
+        self.convert_button.configure(text=f"Convertir ({waiting})" if waiting > 1 else "Convertir")
         self.cancel_button.state(["!disabled" if self.job else "disabled"])
+        if self.job:
+            self.cancel_button.grid()
+        else:
+            self.cancel_button.grid_remove()
+
+    def _show_menu(self, event):
+        """Right click: the actions of the row under the pointer."""
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        if row not in self.tree.selection():
+            self.tree.selection_set(row)
+        self.tree.focus(row)
+        self._refresh_buttons()
+        menu = tk.Menu(
+            self.root, tearoff=False, background=PANEL_HI, foreground=INK, activebackground=ACCENT,
+            activeforeground=WINDOW, borderwidth=0, font=("Segoe UI", 10),
+        )
+        for label, button in (
+            ("Abrir en el reproductor", self.player_button),
+            ("Mostrar en la carpeta", self.folder_button),
+            ("Quitar de la lista", self.remove_button),
+        ):
+            state = "disabled" if button.instate(["disabled"]) else "normal"
+            menu.add_command(label=label, command=button.invoke, state=state)
+        if self.items[row].state == "error":
+            menu.add_command(label="Ver el error", command=self.open_selected)
+        menu.tk_popup(event.x_root, event.y_root)
 
     # Results
 
@@ -743,7 +807,6 @@ class ConverterApp:
 
                 item.notes_found = bool(Score(job.result).notes)
                 item.midi, item.stem = job.publish()
-                item.info = job.info
                 item.state = "done"
         except Exception as exc:  # A failed save must not stop the rest of the queue.
             item.state, item.error = "error", f"No pude guardar el resultado. {exc}"
@@ -824,6 +887,7 @@ class ConverterApp:
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     root = make_root(TITLE, 900, 740, 720, 620)
+    dark_title_bar(root)
     root.state("zoomed")  # Always open maximized.
     app = ConverterApp(root)
     if argv:

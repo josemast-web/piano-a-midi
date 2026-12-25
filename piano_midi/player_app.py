@@ -9,7 +9,7 @@ from tkinter import filedialog, messagebox
 import re
 
 from .audio import OriginalAudio
-from .harmony import analyze
+from .harmony import analyze, read_timing
 from .conversion import AUDIO_EXTENSIONS
 from .midi import Player, Score
 from .roll import FIELD, PianoRoll, pitch_name
@@ -23,26 +23,56 @@ TITLE = "Reproductor MIDI"
 MIDI_EXTENSIONS = (".mid", ".midi", ".kar")
 SPEEDS = [.25, .5, .6, .75, .9, 1.0, 1.1, 1.25, 1.5, 2.0]
 SEEK_STEP = 5.0
+MAX_TRANSPOSE = 12  # Semitones up or down.
 RECENT_LIMIT = 6
 SHORTCUTS = [
     ("Espacio", "Reproducir o pausar"),
     ("← / →", "Retroceder o avanzar 5 s"),
     ("Mayús + ← / →", "Retroceder o avanzar 1 s"),
-    ("Inicio", "Ir al principio (o al punto A)"),
+    ("Inicio", "Ir al principio (o al de la repetición)"),
     ("↑ / ↓", "Más o menos velocidad"),
+    ("Re Pág / Av Pág", "Subir o bajar el tono un semitono"),
     ("+ / − o rueda", "Acercar o alejar las notas"),
-    ("A / B", "Marcar el inicio o el fin del bucle"),
-    ("Mayús + A / B", "Bucle desde / hasta el compás actual"),
+    ("Mayús + A / B", "Repetir desde / hasta el compás actual"),
     ("C", "Repetir compases…"),
     ("N", "Mostrar u ocultar el nombre de las notas"),
-    ("Mayús + arrastrar", "Elegir un bucle en la barra de tiempo"),
-    ("Esc", "Quitar el bucle o salir de pantalla completa"),
+    ("Esc", "Quitar la repetición o salir de pantalla completa"),
     ("M", "Colorear mano izquierda y derecha"),
     ("O", "Escuchar la grabación original junto al MIDI"),
     ("F11", "Pantalla completa"),
     ("Ctrl+O", "Abrir un MIDI"),
     ("F1 o ?", "Mostrar u ocultar esta ayuda"),
 ]
+
+
+# Shown the first time the player is opened: (icon name or None, button text, what it does).
+EXPLANATIONS = [
+    [
+        ("open", None, "Abrir un archivo MIDI"),
+        ("recent", None, "Volver a un archivo abierto antes"),
+        ("zoom_out", None, "Ver más segundos de notas"),
+        ("zoom_in", None, "Ver menos segundos, notas más grandes"),
+        (None, "Notas", "Mostrar u ocultar el nombre de las notas"),
+        (None, "Manos", "Un color para cada mano"),
+        ("help", None, "Atajos de teclado y esta explicación"),
+        ("fullscreen", None, "Pantalla completa"),
+        ("start", None, "Volver al principio"),
+        ("back", None, "Retroceder 5 segundos"),
+        ("play", None, "Reproducir o pausar"),
+        ("forward", None, "Avanzar 5 segundos"),
+    ],
+    [
+        (None, "Compases", "Repetir unos compases o quitar la repetición"),
+        (None, "Tono − +", "Subir o bajar la canción por semitonos"),
+        (None, "Velocidad − +", "Tocar más lento o más rápido"),
+        ("volume", None, "Silenciar el MIDI; la barra ajusta el volumen"),
+        (None, "Original", "Oír la grabación original junto al MIDI"),
+    ],
+]
+
+
+def transpose_label(semitones):
+    return f"{semitones:+d}".replace("-", "−") if semitones else "0"
 
 
 def find_original(midi):
@@ -68,17 +98,21 @@ class PlayerApp:
         self.resume_after_seek = False
         self.seeking = False
         self.rendered = None
-        self.mark_a = None
-        self.mark_b = None
         self.toast_job = None
         self.fullscreen = False
         self.muted_volume = None
-        self.original = None
+        self.original = None  # Decoded only while it is wanted: a long recording takes hundreds of MB.
+        self.original_path = None
         self.original_on = False
         self.speed_notice = False
         self.analysis = None
         self.analysis_job = None  # The thread analysing the score now open.
         self.guide_shown = None
+        self.base_score = None  # The score as written; player.score may be transposed.
+        self.timing = {}  # Its beats and measures once read; transposing does not change them.
+        self.transpose = 0
+        self.transpose_notice = False
+        self.controls_wrapped = False
 
         self._build()
         self._bind_keys()
@@ -86,6 +120,10 @@ class PlayerApp:
         enable_file_drop(root, self._dropped)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._show_welcome()
+        if not self.settings.get("explicaciones_vistas"):
+            self.show_explanations()
+            self.settings["explicaciones_vistas"] = True
+            self.settings.save()
         root.after(15, self._frame)
 
     # Layout
@@ -154,14 +192,14 @@ class PlayerApp:
             seek, text="00:00", background=PANEL, foreground=MUTED, font=("Consolas", 10), width=6,
         )
         self.duration_label.pack(side="right", anchor="s", pady=(0, 2))
-        self.timeline = Timeline(seek, self._seek_start, self._seek_to, self._seek_end, self._timeline_loop)
+        self.timeline = Timeline(seek, self._seek_start, self._seek_to, self._seek_end)
         self.timeline.pack(side="left", fill="x", expand=True, padx=6)
 
         controls = tk.Frame(bottom, background=PANEL)
         controls.pack(fill="x", pady=(6, 0))
 
         transport = tk.Frame(controls, background=PANEL)
-        transport.pack(side="left")
+        transport.grid(row=0, column=0, sticky="w")
         self.start_button = Button(transport, ICONS["start"], lambda: self.seek_to(self._start_point()), tip="Al principio (Inicio)")
         self.back_button = Button(transport, ICONS["back"], lambda: self.skip(-SEEK_STEP), tip="Retroceder 5 s (←)")
         self.play_button = Button(
@@ -173,20 +211,36 @@ class PlayerApp:
             widget.pack(side="left", padx=(pad, 0))
 
         right = tk.Frame(controls, background=PANEL)
-        right.pack(side="right")
+        right.grid(row=0, column=1, sticky="e")
+        sound = tk.Frame(controls, background=PANEL)
+        sound.grid(row=0, column=2, sticky="e")
+        controls.columnconfigure(1, weight=1)
+        controls.bind("<Configure>", lambda event: self._arrange_controls(transport, right, sound, event.width))
 
-        loop = self._group(right, "Bucle")
-        self.a_button = Button(loop, "A", self.mark_loop_start, icon=False, size=10, padx=9, tip="Marcar inicio (A)")
-        self.b_button = Button(loop, "B", self.mark_loop_end, icon=False, size=10, padx=9, tip="Marcar fin (B)")
-        self.loop_button = Button(loop, ICONS["repeat"], self.toggle_loop, tip="Repetir A–B")
+        loop = self._group(right, "Repetir")
         self.measures_button = Button(
             loop, "Compases", self.show_measure_menu, icon=False, size=9, padx=9,
             tip="Repetir por compases (C)",
         )
         self.loop_label = tk.Label(loop, text="", background=PANEL, foreground=LOOP, font=("Segoe UI", 9), width=15)
-        for widget in (self.a_button, self.b_button, self.loop_button, self.measures_button):
-            widget.pack(side="left", padx=(0, 2))
+        self.measures_button.pack(side="left", padx=(0, 2))
         self.loop_label.pack(side="left", padx=(4, 0))
+
+        tone = self._group(right, "Tono")
+        self.lower_button = Button(
+            tone, ICONS["remove"], lambda: self.step_transpose(-1), size=9, tip="Bajar un semitono (Av Pág)",
+        )
+        self.tone_label = tk.Label(
+            tone, text="0", background=PANEL, foreground=TEXT, font=("Segoe UI Semibold", 10), width=4,
+            cursor="hand2",
+        )
+        Tooltip(self.tone_label, "Semitonos respecto al original. Clic: volver al tono original")
+        self.tone_label.bind("<Button-1>", lambda event: self.set_transpose(0))
+        self.higher_button = Button(
+            tone, ICONS["add"], lambda: self.step_transpose(1), size=9, tip="Subir un semitono (Re Pág)",
+        )
+        for widget in (self.lower_button, self.tone_label, self.higher_button):
+            widget.pack(side="left")
 
         speed = self._group(right, "Velocidad")
         self.slower_button = Button(speed, ICONS["remove"], lambda: self.step_speed(-1), size=9, tip="Más lento (↓)")
@@ -200,14 +254,14 @@ class PlayerApp:
         for widget in (self.slower_button, self.speed_label, self.faster_button):
             widget.pack(side="left")
 
-        volume = self._group(right, "MIDI")
+        volume = self._group(sound, "MIDI")
         self.volume_button = Button(volume, ICONS["volume"], self.toggle_mute, size=12, tip="Silenciar el MIDI")
         self.volume_button.pack(side="left")
         self.volume = Slider(volume, lambda value: self._volume_changed(), length=80)
         self.volume.pack(side="left", padx=(2, 0))
         Tooltip(self.volume, "Volumen del MIDI (rueda del ratón para ajustar)")
 
-        original = self._group(right, None)
+        original = self._group(sound, None)
         self.original_button = Button(
             original, "Original", self.toggle_original, icon=False, size=9, padx=10,
             tip="Escuchar la grabación original junto al MIDI (O)",
@@ -219,8 +273,8 @@ class PlayerApp:
 
         self.score_controls = [
             self.start_button, self.back_button, self.play_button, self.forward_button,
-            self.a_button, self.b_button, self.loop_button, self.slower_button, self.faster_button,
-            self.measures_button,
+            self.slower_button, self.faster_button,
+            self.measures_button, self.lower_button, self.higher_button,
         ]
         self._build_overlays()
         self._set_score_controls(False)
@@ -276,6 +330,17 @@ class PlayerApp:
         self.key_label.pack(anchor="e")
         Tooltip(self.measure_label, "Compás actual. Los compases se deducen del ritmo de las notas.")
 
+    def _arrange_controls(self, transport, right, sound, width):
+        """Narrow windows give loop, tone and speed their own row instead of cutting controls off."""
+        wrapped = sum(frame.winfo_reqwidth() for frame in (transport, right, sound)) > width
+        if wrapped == self.controls_wrapped:
+            return
+        self.controls_wrapped = wrapped
+        if wrapped:
+            right.grid(row=1, column=0, columnspan=3, sticky="", pady=(6, 0))
+        else:
+            right.grid(row=0, column=1, columnspan=1, sticky="e", pady=0)
+
     def _group(self, parent, title):
         frame = tk.Frame(parent, background=PANEL)
         frame.pack(side="left", padx=(18, 0))
@@ -310,21 +375,52 @@ class PlayerApp:
         self.recent_box.pack(pady=(18, 0), fill="x")
 
         # Keyboard help card.
-        self.help = tk.Frame(self.stage, background=TIP, padx=22, pady=16)
+        self.help = tk.Frame(
+            self.root, background=TIP, padx=22, pady=16, highlightthickness=1, highlightbackground=LINE,
+        )
         tk.Label(
             self.help, text="Atajos de teclado", background=TIP, foreground=TEXT, font=("Segoe UI Semibold", 12),
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        for row, (keys, action) in enumerate(SHORTCUTS, start=1):
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+        rows = (len(SHORTCUTS) + 1) // 2  # Two columns, so the card fits on small screens.
+        for index, (keys, action) in enumerate(SHORTCUTS):
+            side, row = divmod(index, rows)
+            row += 1
             tk.Label(self.help, text=keys, background=TIP, foreground=ACCENT, font=("Segoe UI Semibold", 10)).grid(
-                row=row, column=0, sticky="w", padx=(0, 18), pady=1,
+                row=row, column=side * 2, sticky="w", padx=(28 if side else 0, 14), pady=1,
             )
             tk.Label(self.help, text=action, background=TIP, foreground=TEXT, font=("Segoe UI", 10)).grid(
-                row=row, column=1, sticky="w", pady=1,
+                row=row, column=side * 2 + 1, sticky="w", pady=1,
             )
         tk.Label(
             self.help, text="Pulsa F1 o Esc para cerrar", background=TIP, foreground=MUTED, font=("Segoe UI", 9),
-        ).grid(row=len(SHORTCUTS) + 1, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ).grid(row=rows + 1, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        Button(
+            self.help, "¿Para qué sirve cada botón?", self.show_explanations, icon=False, size=9, padx=10,
+            background=TIP,
+        ).grid(row=rows + 2, column=0, columnspan=4, sticky="w", pady=(6, 0))
         self.help.bind("<Button-1>", lambda event: self.toggle_help())
+
+        # What every button does.
+        self.explanations = tk.Frame(
+            self.root, background=TIP, padx=22, pady=16, highlightthickness=1, highlightbackground=ACCENT,
+        )
+        tk.Label(
+            self.explanations, text="Para qué sirve cada botón", background=TIP, foreground=TEXT,
+            font=("Segoe UI Semibold", 13),
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+        for column, entries in enumerate(EXPLANATIONS):
+            for row, (icon, text, action) in enumerate(entries, start=1):
+                tk.Label(
+                    self.explanations, text=ICONS[icon] if icon else text, background=TIP, foreground=ACCENT,
+                    font=(icon_font(self.root), 12) if icon else ("Segoe UI Semibold", 10),
+                ).grid(row=row, column=column * 2, padx=(28 if column else 0, 10), pady=1)
+                tk.Label(
+                    self.explanations, text=action, background=TIP, foreground=TEXT, font=("Segoe UI", 10),
+                ).grid(row=row, column=column * 2 + 1, sticky="w", pady=1)
+        Button(
+            self.explanations, "Entendido", self.hide_explanations, icon=False, size=10, primary=True, padx=18,
+            background=TIP,
+        ).grid(row=max(map(len, EXPLANATIONS)) + 1, column=0, columnspan=4, pady=(12, 0))
 
         # Short confirmations for keyboard actions.
         self.toast = tk.Label(
@@ -342,12 +438,12 @@ class PlayerApp:
             "<Home>": lambda: self.seek_to(self._start_point()),
             "<Up>": lambda: self.step_speed(1),
             "<Down>": lambda: self.step_speed(-1),
+            "<Prior>": lambda: self.step_transpose(1),
+            "<Next>": lambda: self.step_transpose(-1),
             "<plus>": lambda: self.zoom_by(1 / 1.25),
             "<KP_Add>": lambda: self.zoom_by(1 / 1.25),
             "<minus>": lambda: self.zoom_by(1.25),
             "<KP_Subtract>": lambda: self.zoom_by(1.25),
-            "<a>": self.mark_loop_start, "<A>": self.mark_loop_start,
-            "<b>": self.mark_loop_end, "<B>": self.mark_loop_end,
             "<Shift-A>": self.measure_loop_start,
             "<Shift-B>": self.measure_loop_end,
             "<c>": self.show_measure_dialog, "<C>": self.show_measure_dialog,
@@ -409,8 +505,17 @@ class PlayerApp:
         if self.help.winfo_ismapped():
             self.help.place_forget()
         else:
-            self.help.place(relx=.5, rely=.45, anchor="center")
+            self.help.place(relx=.5, rely=.5, anchor="center")
             self.help.lift()
+
+    def show_explanations(self):
+        self.help.place_forget()
+        self.explanations.place(relx=.5, rely=.5, anchor="center")
+        self.explanations.lift()
+
+    def hide_explanations(self):
+        self.explanations.place_forget()
+        self.root.focus_set()
 
     def show_toast(self, text):
         self.toast.configure(text=text)
@@ -421,11 +526,13 @@ class PlayerApp:
         self.toast_job = self.root.after(1300, self.toast.place_forget)
 
     def _escape(self):
-        if self.fullscreen:
+        if self.explanations.winfo_ismapped():
+            self.hide_explanations()
+        elif self.fullscreen:
             self.toggle_fullscreen()
         elif self.help.winfo_ismapped():
             self.toggle_help()
-        elif self.player.loop or self.mark_a is not None:
+        elif self.player.loop:
             self.clear_loop()
 
     def toggle_fullscreen(self):
@@ -484,9 +591,12 @@ class PlayerApp:
             messagebox.showerror(TITLE, f"No pude abrir «{path.name}».\n\n{exc}", parent=self.root)
             return
         self.seeking = False
-        self.mark_a = self.mark_b = None
         self.player.load(score)
-        self.roll.set_loop(None)
+        self.base_score = score
+        self.timing = {}
+        self.transpose = 0
+        self.transpose_notice = False
+        self._show_transpose()
         self.roll.set_analysis(None)
         self.roll.set_score(score)
         self._start_analysis(score)
@@ -517,6 +627,35 @@ class PlayerApp:
                  f"{pitch_name(min(pitches), flats)} – {pitch_name(max(pitches), flats)}  ·  carpeta {score.path.parent.name}",
         )
 
+    # Transpose
+
+    def set_transpose(self, semitones):
+        if not self.has_notes:
+            return
+        semitones = min(MAX_TRANSPOSE, max(-MAX_TRANSPOSE, semitones))
+        if semitones != self.transpose:
+            score = self.base_score.transposed(semitones) if semitones else self.base_score
+            try:
+                self.player.replace_score(score)
+            except OSError as exc:
+                messagebox.showerror(TITLE, str(exc), parent=self.root)
+                return
+            self.transpose = semitones
+            self.roll.set_analysis(None)
+            self.roll.set_score(score)
+            self._start_analysis(score)
+            self._show_info()
+            self.rendered = None
+            self._show_transpose()
+        plural = "" if abs(semitones) == 1 else "s"
+        self.show_toast(f"Tono {transpose_label(semitones)} semitono{plural}" if semitones else "Tono original")
+
+    def step_transpose(self, direction):
+        self.set_transpose(self.transpose + direction)
+
+    def _show_transpose(self):
+        self.tone_label.configure(text=transpose_label(self.transpose), foreground=ACCENT if self.transpose else TEXT)
+
     # Harmony and measures
 
     def _start_analysis(self, score):
@@ -527,10 +666,13 @@ class PlayerApp:
         if not score.notes:
             return
         job = {"score": score, "result": None, "error": None}
+        base, timing = self.base_score, self.timing
 
         def work():
             try:
-                job["result"] = analyze(score)
+                if "read" not in timing:
+                    timing["read"] = read_timing(base)
+                job["result"] = analyze(score, timing["read"])
             except Exception as exc:  # A failed analysis must not stop playback.
                 job["error"] = exc
 
@@ -608,19 +750,25 @@ class PlayerApp:
     def _attach_original(self, audio_path):
         if self.original:
             self.original.close()
-        self.original = OriginalAudio(audio_path) if audio_path else None
+        self.original = None
+        self.original_path = audio_path
         self.speed_notice = False
-        if self.original:
-            self.original.set_volume(self.original_volume.get() / 100)
+        if audio_path:
             self.original_button.set_tip(f"Escuchar «{audio_path.name}» junto al MIDI (O)")
         else:
             self.original_button.set_tip("Elegir la grabación original de este MIDI (O)")
+        self._open_original()
+
+    def _open_original(self):
+        if self.original is None and self.original_path and self.original_on:
+            self.original = OriginalAudio(self.original_path)
+            self.original.set_volume(self.original_volume.get() / 100)
         self.original_button.set_selected(bool(self.original and self.original_on))
 
     def toggle_original(self):
         if not self.player.score:
             return
-        if self.original is None:
+        if self.original_path is None:
             selected = filedialog.askopenfilename(
                 parent=self.root, title="Grabación original de este MIDI",
                 initialdir=self.player.score.path.parent,
@@ -633,8 +781,8 @@ class PlayerApp:
             self._attach_original(Path(selected))
         else:
             self.original_on = not self.original_on
-            self.original_button.set_selected(self.original_on)
-            if not self.original_on:
+            self._open_original()
+            if not self.original_on and self.original:
                 self.original.stop()
         self.settings["original"] = self.original_on
         if self.original_on:
@@ -658,16 +806,21 @@ class PlayerApp:
             self.original_on = False
             self.original_button.set_selected(False)
             audio.error = ""
-            self.original = None
+            self.original = self.original_path = None
             return
         player = self.player
-        wanted = self.original_on and audio.ready and player.playing and player.speed == 1.0
+        wanted = (
+            self.original_on and audio.ready and player.playing and player.speed == 1.0 and not self.transpose
+        )
         if not wanted:
             if audio.playing:
                 audio.stop()
             if self.original_on and player.playing and player.speed != 1.0 and not self.speed_notice:
                 self.speed_notice = True
                 self.show_toast("La grabación original solo suena a velocidad 1×")
+            if self.original_on and player.playing and self.transpose and not self.transpose_notice:
+                self.transpose_notice = True
+                self.show_toast("La grabación original solo suena en el tono original")
             return
         position = player.position
         heard = audio.position()
@@ -774,79 +927,23 @@ class PlayerApp:
             self.volume.set(self.muted_volume or 80)
         self._volume_changed()
 
-    # A–B repeat
-
-    def mark_loop_start(self):
-        if not self.has_notes:
-            return
-        self.mark_a = self.player.position
-        if self.mark_b is not None and self.mark_b <= self.mark_a:
-            self.mark_b = None
-        self._update_loop()
-        self.show_toast(f"Inicio del bucle en {clock_text(self.mark_a)}" + ("" if self.mark_b else " · ahora marca B"))
-
-    def mark_loop_end(self):
-        if not self.has_notes:
-            return
-        position = self.player.position
-        if self.mark_a is None or position <= self.mark_a:
-            self.mark_a = max(0.0, position - 5.0)
-        self.mark_b = position
-        self._update_loop()
-
-    def _timeline_loop(self, loop):
-        if loop:
-            # Pixels map to fractions of a second; snap to tenths so labels read as chosen.
-            self.mark_a, self.mark_b = (round(value, 1) for value in loop)
-        else:
-            self.mark_a = self.mark_b = None
-        self._update_loop()
-        self.root.focus_set()
-
-    def toggle_loop(self):
-        if self.player.loop:
-            self.player.set_loop(None, None)
-            self._show_loop()
-            self.show_toast("Bucle desactivado")
-        elif self.mark_a is not None and self.mark_b is not None:
-            self._update_loop()
-        else:
-            self.show_toast("Marca A y B, o arrastra con Mayús en la barra de tiempo")
+    # Repeat by measures
 
     def clear_loop(self):
-        self.mark_a = self.mark_b = None
-        self._update_loop()
-        self.show_toast("Bucle quitado")
-
-    def _update_loop(self):
-        if self.mark_a is not None and self.mark_b is not None:
-            self.player.set_loop(self.mark_a, self.mark_b)
-            if self.player.loop:
-                self.show_toast(f"Repitiendo {clock_text(self.player.loop[0])} – {clock_text(self.player.loop[1])}")
-        else:
-            self.player.set_loop(None, None)
+        self.player.set_loop(None, None)
         self._show_loop()
+        self.show_toast("Repetición quitada")
 
     def _show_loop(self):
         loop = self.player.loop
-        self.roll.set_loop(loop)
         self.timeline.set_loop(loop)
-        self.loop_button.set_selected(bool(loop))
-        self.a_button.set_selected(self.mark_a is not None)
-        self.b_button.set_selected(self.mark_b is not None)
+        self.measures_button.set_selected(bool(loop))
         span = self._loop_measures(loop)
+        text = ""
         if span:
             first, last = span
             text = f"Compás {first + 1}" if first == last else f"Compases {first + 1}–{last + 1}"
-        elif loop:
-            text = f"{clock_text(loop[0])}–{clock_text(loop[1])}"
-        elif self.mark_a is not None:
-            text = f"A {clock_text(self.mark_a)}"
-        else:
-            text = ""
         self.loop_label.configure(text=text)
-
-    # Repeat by measures
 
     def _measures_ready(self):
         if not self.has_notes:
@@ -888,8 +985,7 @@ class PlayerApp:
         count = analysis.measure_count
         first = min(max(0, first), count - 1)
         last = min(max(first, last), count - 1)
-        self.mark_a, self.mark_b = analysis.measure_span(first, last)
-        self.player.set_loop(self.mark_a, self.mark_b)
+        self.player.set_loop(*analysis.measure_span(first, last))
         self._show_loop()
         if self.player.loop:
             label = f"el compás {first + 1}" if first == last else f"los compases {first + 1}–{last + 1}"
@@ -903,10 +999,6 @@ class PlayerApp:
         span = self._loop_measures(self.player.loop) if self.player.loop else None
         if span and span[1] >= first:
             last = span[1]
-        elif self.mark_b is not None:
-            end = self.analysis.measure_at(self.mark_b - .01)
-            if end is not None and end >= first:
-                last = end
         self.repeat_measures(first, last)
 
     def measure_loop_end(self):
@@ -917,10 +1009,6 @@ class PlayerApp:
         span = self._loop_measures(self.player.loop) if self.player.loop else None
         if span and span[0] <= last:
             first = span[0]
-        elif self.mark_a is not None:
-            start = self.analysis.measure_at(self.mark_a + .01)
-            if start is not None and start <= last:
-                first = start
         self.repeat_measures(first, last)
 
     def show_measure_menu(self):
@@ -942,6 +1030,9 @@ class PlayerApp:
         menu.add_command(label="Hasta este compás   (Mayús+B)", command=self.measure_loop_end)
         menu.add_separator()
         menu.add_command(label="Elegir compases…   (C)", command=self.show_measure_dialog)
+        if self.player.loop:
+            menu.add_separator()
+            menu.add_command(label="Quitar la repetición   (Esc)", command=self.clear_loop)
         button = self.measures_button
         menu.tk_popup(button.winfo_rootx(), button.winfo_rooty())
 
@@ -1032,7 +1123,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     # Let the playback thread take the interpreter sooner than the default 5 ms.
     sys.setswitchinterval(.001)
-    root = make_root(TITLE, 1180, 680, 820, 500, background=BG)
+    root = make_root(TITLE, 1320, 820, 820, 500, background=BG)
     app = PlayerApp(root)
     if argv:
         root.after(50, app.load, Path(argv[0]))

@@ -14,8 +14,6 @@ BLACK_KEY = "#162229"
 BLACK_KEY_EDGE = "#0B1419"
 KEY_LABEL = "#7D8E95"
 HIT_LINE = "#3FD0B6"
-LOOP_BAND = "#1A2019"
-LOOP_EDGE = "#C9963F"
 MESSAGE = "#8DA4AE"
 PEDAL = "#7E6BC9"
 PEDAL_WIDTH = 5
@@ -95,8 +93,6 @@ class PianoRoll(tk.Canvas):
         self.message_item = None
         self.look_ahead = LOOK_AHEAD
         self.hands = False
-        self.loop = None
-        self.loop_items = ()
         self.analysis = None
         self.flats = False
         self.names = True
@@ -109,18 +105,14 @@ class PianoRoll(tk.Canvas):
             collection.clear()
         self.grid_lines.clear()
         self.message_item = None
-        self.loop_items = ()
         self.drawn_position = None
-        if width < 2 or height < 78:
+        if width < 2 or height < 130:
             return
 
         white = [pitch for pitch in PIANO if pitch % 12 not in BLACK_PITCHES]
         self.key_width = width / len(white)
-        keyboard_height = min(96, max(46, height * .17))
+        keyboard_height = min(200, max(80, height * .3))
         self.key_top = height - keyboard_height
-
-        # The A–B repeat region sits under the lanes, so they stay visible inside it.
-        band = self.create_rectangle(0, -10, width, -10, fill=LOOP_BAND, width=0)
 
         white_index = 0
         for pitch in PIANO:
@@ -141,13 +133,6 @@ class PianoRoll(tk.Canvas):
         for _ in range(ceil(MAX_LOOK_AHEAD) + 1):
             self.grid_lines.append(self.create_line(0, -10, width, -10, fill=FIELD_LINE))
 
-        # The loop edges go above the second lines, which they often coincide with.
-        self.loop_items = (
-            band,
-            self.create_line(0, -10, width, -10, fill=LOOP_EDGE, dash=(6, 4), width=2),
-            self.create_line(0, -10, width, -10, fill=LOOP_EDGE, dash=(6, 4), width=2),
-        )
-
         names = FLAT_NAMES if self.flats else NOTE_NAMES
         for pitch in white:
             left, right = self.lanes[pitch]
@@ -158,8 +143,9 @@ class PianoRoll(tk.Canvas):
             if self.key_width > 9:
                 label = pitch_name(pitch) if pitch % 12 == 0 and self.key_width > 15 else names[pitch % 12]
                 self.create_text(
-                    (left + right) / 2, height - 9, text=label,
-                    font=("Segoe UI Semibold" if pitch % 12 == 0 else "Segoe UI", 7), fill=KEY_LABEL, tags="keys",
+                    (left + right) / 2, height - 12, text=label,
+                    font=("Segoe UI Semibold" if pitch % 12 == 0 else "Segoe UI", 9 if self.key_width > 18 else 7),
+                    fill=KEY_LABEL, tags="keys",
                 )
         for pitch in PIANO:
             if pitch % 12 in BLACK_PITCHES:
@@ -171,8 +157,8 @@ class PianoRoll(tk.Canvas):
                 )
                 if right - left > 13:
                     self.create_text(
-                        (left + right) / 2, black_bottom - 8, text=names[pitch % 12],
-                        font=("Segoe UI", 6), fill=KEY_LABEL_DARK, tags="keys",
+                        (left + right) / 2, black_bottom - 10, text=names[pitch % 12],
+                        font=("Segoe UI", 7), fill=KEY_LABEL_DARK, tags="keys",
                     )
         self.create_line(0, self.key_top, width, self.key_top, fill=HIT_LINE, width=2, tags="keys")
 
@@ -221,10 +207,6 @@ class PianoRoll(tk.Canvas):
             self.hands = hands
             self._layout()
 
-    def set_loop(self, loop):
-        self.loop = loop
-        self.render(self.position)
-
     def _clear_notes(self):
         self.delete("notes")
         self.delete("pedal")
@@ -247,7 +229,6 @@ class PianoRoll(tk.Canvas):
         else:
             self._clear_notes()
             self._place_grid([])
-            self._place_loop(position, 1)
             if self.score and self.message_item is None:
                 self.message_item = self.create_text(
                     self.winfo_width() / 2, self.key_top * .45, text="Este MIDI no tiene notas",
@@ -311,23 +292,6 @@ class PianoRoll(tk.Canvas):
             y = heights[index] if index < len(heights) else -10
             self.coords(line, 0, y, width, y)
 
-    def _place_loop(self, position, pixels_per_second):
-        if not self.loop_items:
-            return
-        band, start_edge, end_edge = self.loop_items
-        width = self.winfo_width()
-        if not self.loop or not self.score or not self.score.notes:
-            for item in self.loop_items:
-                self.coords(item, 0, -10, 0, -10)
-            return
-        start, end = self.loop
-        top = self.key_top - (end - position) * pixels_per_second
-        bottom = self.key_top - (start - position) * pixels_per_second
-        self.coords(band, 0, max(-10, top), width, min(self.key_top, bottom))
-        self.coords(end_edge, 0, top, width, top)
-        y = bottom if bottom < self.key_top else -10
-        self.coords(start_edge, 0, y, width, y)
-
     def _draw_bars(self, position, horizon, pixels_per_second):
         """Measure lines with their numbers, and faint beat lines, when the measures are known."""
         self.delete("bars")
@@ -353,7 +317,6 @@ class PianoRoll(tk.Canvas):
     def _draw_notes(self, position, active):
         pixels_per_second = self.key_top / self.look_ahead
         horizon = position + self.look_ahead
-        self._place_loop(position, pixels_per_second)
         if self.analysis and self.analysis.measures:
             self._place_grid([])
         else:

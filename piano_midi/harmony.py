@@ -130,14 +130,26 @@ class Analysis:
         return self.measures[first], self.measures[last + 1]
 
 
-def analyze(score):
-    analysis = Analysis()
+def read_timing(score):
+    """Only the beats, measures and tempo. They are the same for every transposition."""
+    timing = Analysis()
+    if score.notes:
+        _find_measures(timing, score)
+    return timing
+
+
+def analyze(score, timing=None):
+    """timing: what read_timing gave for this piece, to avoid reading it again."""
+    timing = timing or read_timing(score)
+    analysis = Analysis(
+        beats=timing.beats, measures=timing.measures, beats_per_measure=timing.beats_per_measure,
+        tempo=timing.tempo, tempo_from_file=timing.tempo_from_file,
+    )
     notes = score.notes
     if not notes:
         return analysis
     _find_key(analysis, notes)
     _find_melody(analysis, notes)
-    _find_measures(analysis, score)
     _find_chords(analysis, score)
     return analysis
 
